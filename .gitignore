@@ -5,6 +5,10 @@ node_modules/
 .wwebjs_auth/
 .wwebjs_cache/
 
+# Secrets and local env
+.env
+.env.*
+
 # Local config / AI guidance
 .github/
 

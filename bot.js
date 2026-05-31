@@ -19,8 +19,19 @@
  *  node bot.js
  */
 
+require('dotenv').config();
+
 const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcode = require('qrcode-terminal');
+
+// Group IDs from .env (GROUP_ID or Group_ID). Comma-separated for multiple groups.
+function getAllowedGroupsFromEnv() {
+  const raw = process.env.GROUP_ID || process.env.Group_ID || '';
+  return raw
+    .split(',')
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0);
+}
 
 // ─── CONFIGURATION ────────────────────────────────────────────────────────────
 
@@ -28,11 +39,8 @@ const CONFIG = {
   // Set to false to only moderate the group(s) listed in allowedGroups below
   enforceInAllGroups: false,
 
-  // Paste your group ID here (printed in console when bot starts)
-  // Example: '120363198765432100@g.us'
-  allowedGroups: [
-    '120363424435088060@g.us',
-  ],
+  // Loaded from .env — see .env.example
+  allowedGroups: getAllowedGroupsFromEnv(),
 
   // If true, admins' messages are NOT deleted (they are exempt)
   exemptAdmins: true,
@@ -123,11 +131,9 @@ client.on('ready', async () => {
   if (CONFIG.enforceInAllGroups) {
     console.log('🔍 Monitoring: ALL groups');
   } else {
-    const configured = CONFIG.allowedGroups.filter(
-      (id) => id !== 'PASTE_YOUR_GROUP_ID_HERE@g.us'
-    );
+    const configured = CONFIG.allowedGroups;
     if (configured.length === 0) {
-      console.log('⚠️  Monitoring: NONE — replace PASTE_YOUR_GROUP_ID_HERE in CONFIG.allowedGroups');
+      console.log('⚠️  Monitoring: NONE — set GROUP_ID in your .env file (see .env.example)');
     } else {
       console.log(`🔍 Monitoring: ${configured.length} group(s):`);
       configured.forEach((id) => console.log(`   → ${id}`));
@@ -143,12 +149,93 @@ client.on('ready', async () => {
 });
 
 // ─── HELPER: Check if sender is admin ────────────────────────────────────────
+// WhatsApp often sends msg.author as @lid while participants use @c.us — resolve both.
 
-function isSenderAdmin(chat, msg) {
-  const participant = chat.participants.find(
-    (p) => p.id._serialized === msg.author || p.id._serialized === msg.from
+function participantSerializedIds(participant) {
+  const id = participant.id;
+  const out = new Set();
+  if (!id) return out;
+  if (typeof id === 'string') {
+    out.add(id);
+    return out;
+  }
+  if (id._serialized) out.add(id._serialized);
+  if (id.user) {
+    out.add(`${id.user}@c.us`);
+    out.add(id.user);
+  }
+  return out;
+}
+
+async function collectSenderIds(client, msg, contact) {
+  const ids = new Set();
+  const add = (v) => {
+    if (v && typeof v === 'string') ids.add(v);
+  };
+
+  add(msg.author);
+  if (contact?.id?._serialized) add(contact.id._serialized);
+  if (contact?.number) {
+    add(contact.number);
+    add(`${contact.number}@c.us`);
+  }
+
+  const seed = [...ids];
+  for (const id of seed) {
+    try {
+      const c = await client.getContactById(id);
+      if (c?.id?._serialized) add(c.id._serialized);
+      if (c?.number) add(`${c.number}@c.us`);
+    } catch {
+      // ignore lookup failures
+    }
+  }
+
+  if (typeof client.getContactLidAndPhone === 'function' && seed.length > 0) {
+    try {
+      const mappings = await client.getContactLidAndPhone(seed);
+      for (const m of mappings || []) {
+        add(m.lid);
+        add(m.pn);
+      }
+    } catch {
+      // ignore LID mapping failures
+    }
+  }
+
+  return ids;
+}
+
+function participantMatchesSender(participant, senderIds, contact) {
+  const pIds = participantSerializedIds(participant);
+  for (const sid of senderIds) {
+    if (pIds.has(sid)) return true;
+    const userPart = sid.split('@')[0];
+    if (participant.id?.user && participant.id.user === userPart) return true;
+  }
+  if (contact?.number && participant.id?.user === contact.number) return true;
+  return false;
+}
+
+async function isSenderAdmin(client, chat, msg, contact) {
+  let groupChat = chat;
+  try {
+    const fresh = await client.getChatById(chat.id._serialized);
+    if (fresh?.isGroup) groupChat = fresh;
+  } catch {
+    // use cached chat
+  }
+
+  const participants = groupChat.participants || [];
+  if (participants.length === 0) return false;
+
+  const senderIds = await collectSenderIds(client, msg, contact);
+
+  return participants.some(
+    (p) =>
+      participantMatchesSender(p, senderIds, contact) &&
+      (p.isAdmin || p.isSuperAdmin)
   );
-  return participant && (participant.isAdmin || participant.isSuperAdmin);
 }
 
 // ─── HELPER: Try to delete and warn ──────────────────────────────────────────
@@ -190,8 +277,8 @@ client.on('message_create', async (msg) => {
     const contact = await msg.getContact();
     const senderNumber = contact.number;
 
-    // Exempt admins
-    if (CONFIG.exemptAdmins && isSenderAdmin(chat, msg)) {
+    // Exempt admins (resolves @lid vs @c.us ID mismatch)
+    if (CONFIG.exemptAdmins && (await isSenderAdmin(client, chat, msg, contact))) {
       console.log(`   ↳ Skipped (sender is admin)`);
       return;
     }
